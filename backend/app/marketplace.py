@@ -224,17 +224,6 @@ def create_app(path=None):
                 fail(404,"Предложение не найдено")
             c.execute("UPDATE jobs SET status='assigned',worker_id=?,agreed_price=? WHERE id=?",(o["worker_id"],o["price"],jid))
             return obj(getjob(c,jid))
-    @app.post("/api/jobs/{jid}/{action}")
-    def transition(jid:int,action:Literal["submit","complete","cancel"],authorization:str|None=Header(default=None)):
-        with db(True) as c:
-            u=user(c,authorization);j=getjob(c,jid)
-            expected,target,aid={"submit":("assigned","submitted",j["worker_id"]),"complete":("submitted","done",j["customer_id"]),"cancel":("open","cancelled",j["customer_id"])}[action]
-            if aid!=u["id"]:
-                fail(403,"Нет полномочий")
-            if j["status"]!=expected:
-                fail(409,"Недопустимый статус")
-            c.execute("UPDATE jobs SET status=? WHERE id=?",(target,jid))
-            return obj(getjob(c,jid))
     @app.post("/api/jobs/{jid}/review",status_code=201)
     def review(jid:int,data:Review,authorization:str|None=Header(default=None)):
         with db(True) as c:
@@ -249,6 +238,17 @@ def create_app(path=None):
             except sqlite3.IntegrityError:
                 fail(409,"Отзыв уже оставлен")
             return account(c,recipient)
+    @app.post("/api/jobs/{jid}/{action}")
+    def transition(jid:int,action:Literal["submit","complete","cancel"],authorization:str|None=Header(default=None)):
+        with db(True) as c:
+            u=user(c,authorization);j=getjob(c,jid)
+            expected,target,aid={"submit":("assigned","submitted",j["worker_id"]),"complete":("submitted","done",j["customer_id"]),"cancel":("open","cancelled",j["customer_id"])}[action]
+            if aid!=u["id"]:
+                fail(403,"Нет полномочий")
+            if j["status"]!=expected:
+                fail(409,"Недопустимый статус")
+            c.execute("UPDATE jobs SET status=? WHERE id=?",(target,jid))
+            return obj(getjob(c,jid))
     @app.get("/api/profiles/{aid}/reviews")
     def reviews(aid:int):
         with db() as c:
