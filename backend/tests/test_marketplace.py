@@ -29,7 +29,8 @@ def test_full_marketplace_lifecycle(tmp_path):
         assert len(c.get("/api/mine",headers=customer).json()[0]["offers"])==2
         assert len(c.get("/api/mine",headers=worker).json()[0]["offers"])==1
         assert c.post(url+"/accept",json={"offer_id":oid},headers=outsider).status_code==403
-        assert c.post(url+"/review",json={"score":5},headers=worker).status_code==409
+        assert c.post(url+"/review",json={"score":5},headers=worker).status_code==403
+        assert c.post(url+"/review",json={"score":5},headers=customer).status_code==409
         assert c.post(url+"/accept",json={"offer_id":oid},headers=customer).json()["agreed_price"]==1200
         assert c.post(url+"/accept",json={"offer_id":oid},headers=customer).status_code==409
         assert c.get("/api/jobs").json()==[]
