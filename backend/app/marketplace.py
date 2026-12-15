@@ -36,6 +36,18 @@ CREATE TABLE IF NOT EXISTS offers (
  id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL REFERENCES jobs(id), worker_id INTEGER NOT NULL REFERENCES accounts(id),
  price INTEGER NOT NULL CHECK(price>0), note TEXT NOT NULL, UNIQUE(job_id,worker_id)
 );
+CREATE TABLE IF NOT EXISTS offer_messages (
+ id INTEGER PRIMARY KEY, offer_id INTEGER NOT NULL REFERENCES offers(id),
+ author_id INTEGER NOT NULL REFERENCES accounts(id),
+ body TEXT NOT NULL, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS ix_offer_messages ON offer_messages(offer_id,id);
+CREATE TABLE IF NOT EXISTS worker_details (
+ account_id INTEGER PRIMARY KEY REFERENCES accounts(id),
+ experience INTEGER NOT NULL DEFAULT 0 CHECK(experience BETWEEN 0 AND 80),
+ price_from INTEGER NOT NULL DEFAULT 0 CHECK(price_from>=0),
+ services TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS reviews (
  id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL REFERENCES jobs(id),
  author_id INTEGER NOT NULL REFERENCES accounts(id), recipient_id INTEGER NOT NULL REFERENCES accounts(id),
@@ -69,6 +81,16 @@ class Review(BaseModel):
     score: int = Field(ge=1,le=5)
     note: str = Field(default="",max_length=500)
 
+class ProfileUpdate(BaseModel):
+    city: str = Field(min_length=2,max_length=80)
+    specialty: str = Field(max_length=80)
+    bio: str = Field(default="",max_length=500)
+    experience: int = Field(default=0,ge=0,le=80)
+    price_from: int = Field(default=0,ge=0,le=10000000)
+    services: str = Field(default="",max_length=1000)
+class Message(BaseModel):
+    body: str = Field(min_length=1,max_length=1500)
+
 def now():
     return datetime.now(timezone.utc).isoformat()
 def digest(s):
@@ -95,6 +117,7 @@ def create_app(path=None):
     def db(write=False):
         conn=sqlite3.connect(dbpath, timeout=10)
         conn.row_factory=sqlite3.Row
+        conn.create_function("fold",1,lambda s:(s or "").casefold(),deterministic=True)
         conn.execute("PRAGMA foreign_keys=ON")
         try:
             if write:
@@ -123,8 +146,11 @@ def create_app(path=None):
     def account(c,aid):
         row=c.execute("""SELECT a.id,a.name,a.role,a.city,a.specialty,a.bio,
             (SELECT ROUND(AVG(score),2) FROM reviews WHERE recipient_id=a.id) AS rating,
-            (SELECT COUNT(*) FROM reviews WHERE recipient_id=a.id) AS review_count
-            FROM accounts a WHERE a.id=?""",(aid,)).fetchone()
+            (SELECT COUNT(*) FROM reviews WHERE recipient_id=a.id) AS review_count,
+            (SELECT COUNT(*) FROM jobs WHERE worker_id=a.id AND status='done') AS completed,
+            COALESCE(d.experience,0) AS experience, COALESCE(d.price_from,0) AS price_from,
+            COALESCE(d.services,'') AS services
+            FROM accounts a LEFT JOIN worker_details d ON d.account_id=a.id WHERE a.id=?""",(aid,)).fetchone()
         return obj(row)
     def getjob(c,jid):
         row=c.execute("SELECT * FROM jobs WHERE id=?",(jid,)).fetchone()
@@ -172,11 +198,39 @@ def create_app(path=None):
     def me(authorization:str|None=Header(default=None)):
         with db() as c:
             return account(c,user(c,authorization)["id"])
+    @app.put("/api/me/profile")
+    def edit_profile(data:ProfileUpdate,authorization:str|None=Header(default=None)):
+        with db(True) as c:
+            u=user(c,authorization);role(u,"worker")
+            c.execute("UPDATE accounts SET city=?,specialty=?,bio=? WHERE id=?",
+                      (clean(data.city),category(data.specialty),data.bio.strip(),u["id"]))
+            c.execute("""INSERT INTO worker_details(account_id,experience,price_from,services)
+                         VALUES(?,?,?,?) ON CONFLICT(account_id) DO UPDATE SET
+                         experience=excluded.experience,price_from=excluded.price_from,services=excluded.services""",
+                      (u["id"],data.experience,data.price_from,data.services.strip()))
+            return account(c,u["id"])
     @app.get("/api/workers")
-    def workers(city:str="",specialty:str=""):
+    def workers(city:str=Query("",max_length=80),specialty:str=Query("",max_length=80),
+                q:str=Query("",max_length=120),sort:Literal["rating","price","recent"]="rating"):
+        order={"rating":"rating DESC NULLS LAST, reviews DESC, a.id DESC",
+               "price":"CASE WHEN COALESCE(d.price_from,0)=0 THEN 1 ELSE 0 END, d.price_from, a.id DESC",
+               "recent":"a.id DESC"}[sort]
+        city,q=city.strip().casefold(),q.strip().casefold()
         with db() as c:
-            rows=c.execute("SELECT id FROM accounts WHERE role='worker' AND (?='' OR city=?) AND (?='' OR specialty=?) ORDER BY id DESC LIMIT 100",(city,city,specialty,specialty)).fetchall()
+            rows=c.execute("""SELECT a.id,
+                  (SELECT AVG(score) FROM reviews WHERE recipient_id=a.id) AS rating,
+                  (SELECT COUNT(*) FROM reviews WHERE recipient_id=a.id) AS reviews
+                  FROM accounts a LEFT JOIN worker_details d ON d.account_id=a.id
+                  WHERE a.role='worker' AND (?='' OR fold(a.city)=?) AND (?='' OR a.specialty=?)
+                  AND (?='' OR instr(fold(a.name||' '||a.specialty||' '||a.bio||' '||COALESCE(d.services,'')),?)>0)
+                  ORDER BY """+order+" LIMIT 100",(city,city,specialty,specialty,q,q)).fetchall()
             return [account(c,r["id"]) for r in rows]
+    @app.get("/api/profiles/{aid}")
+    def public_profile(aid:int):
+        with db() as c:
+            if not c.execute("SELECT 1 FROM accounts WHERE id=? AND role='worker'",(aid,)).fetchone():
+                fail(404,"Специалист не найден")
+            return account(c,aid)
     @app.get("/api/jobs")
     def jobs(city:str="",category_filter:str=Query("",alias="category")):
         with db() as c:
@@ -210,6 +264,27 @@ def create_app(path=None):
                 cur=c.execute("INSERT INTO offers(job_id,worker_id,price,note) VALUES (?,?,?,?)",(jid,u["id"],data.price,data.note.strip()))
             except sqlite3.IntegrityError:
                 fail(409,"Вы уже предложили цену")
+            return {"id":cur.lastrowid}
+    def chat_access(c,oid,u):
+        row=c.execute("""SELECT o.id,o.worker_id,j.customer_id,j.status,j.worker_id AS chosen
+                         FROM offers o JOIN jobs j ON j.id=o.job_id WHERE o.id=?""",(oid,)).fetchone()
+        if not row or u["id"] not in (row["worker_id"],row["customer_id"]):
+            fail(404,"Диалог не найден")
+        return row
+    @app.get("/api/offers/{oid}/messages")
+    def messages(oid:int,authorization:str|None=Header(default=None)):
+        with db() as c:
+            u=user(c,authorization);chat_access(c,oid,u)
+            rows=c.execute("SELECT id,author_id,body,created FROM offer_messages WHERE offer_id=? ORDER BY id DESC LIMIT 100",(oid,)).fetchall()
+            return [obj(r) for r in reversed(rows)]
+    @app.post("/api/offers/{oid}/messages",status_code=201)
+    def send_message(oid:int,data:Message,authorization:str|None=Header(default=None)):
+        with db(True) as c:
+            u=user(c,authorization);row=chat_access(c,oid,u)
+            if row["status"]!="open" and not (row["status"] in ("assigned","submitted") and row["chosen"]==row["worker_id"]):
+                fail(409,"Диалог закрыт для новых сообщений")
+            cur=c.execute("INSERT INTO offer_messages(offer_id,author_id,body) VALUES(?,?,?)",
+                          (oid,u["id"],clean(data.body)))
             return {"id":cur.lastrowid}
     @app.post("/api/jobs/{jid}/accept")
     def accept(jid:int,data:Accept,authorization:str|None=Header(default=None)):
