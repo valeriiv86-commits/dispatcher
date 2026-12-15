@@ -1,0 +1,25 @@
+# Lab only. Do not enable with the live bot token.
+[Unit]
+Description=Dispatcher isolated Telegram owner lab
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=dispatcher-telegram-lab
+StateDirectoryMode=0700
+LoadCredential=bot_token:/etc/dispatcher-telegram-lab/bot.token
+LoadCredential=owner_id:/etc/dispatcher-telegram-lab/owner.id
+ExecStart=/usr/bin/python3 /opt/dispatcher-telegram-lab/backend/app/telegram_owner.py
+Restart=on-failure
+RestartSec=15
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target
